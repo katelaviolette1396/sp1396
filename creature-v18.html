@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; background: #0d1117; overflow: hidden; cursor: none; }
+canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function() {
+  var canvas = document.getElementById("c");
+  var ctx = canvas.getContext("2d");
+  
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+  resize();
+  
+  var mouse = { x: canvas.width / 2, y: canvas.height / 2 };
+  var time = 0;
+  var walkPhase = 0; // Global walk cycle phase
+
+  // ==================== UTILITY FUNCTIONS ====================
+  function dist(x1, y1, x2, y2) {
+    return Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+  }
+  
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  
+  function clamp(val, min, max) {
+    return Math.max(min, Math.min(max, val));
+  }
+
+  // ==================== SEGMENT CLASS ====================
+  function Segment(x, y, len, angle) {
+    this.x = x;
+    this.y = y;
+    this.len = len;
+    this.angle = angle;
+  }
+  
+  Segment.prototype.startX = function() {
+    return this.x - Math.cos(this.angle) * this.len;
+  };
+  
+  Segment.prototype.startY = function() {
+    return this.y - Math.sin(this.angle) * this.len;
+  };
+  
+  Segment.prototype.follow = function(tx, ty) {
+    var dx = tx - this.x;
+    var dy = ty - this.y;
+    this.angle = Math.atan2(dy, dx);
+    this.x = tx - Math.cos(this.angle) * this.len;
+    this.y = ty - Math.sin(this.angle) * this.len;
+  };
+  
+  Segment.prototype.draw = function() {
+    ctx.beginPath();
+    ctx.moveTo(this.startX(), this.startY());
+    ctx.lineTo(this.x, this.y);
+    ctx.stroke();
+  };
+
+  // ==================== SPINE CHAIN WITH CONSTRAINTS ====================
+  function SpineChain(x, y, lengths, stiffness) {
+    this.segments = [];
+    this.stiffness = stiffness || 0.1; // How much segments resist bending
+    this.damping = 0.85;
+    
+    var cx = x, cy = y;
+    var angle = Math.PI;
+    
+    for (var i = 0; i < lengths.length; i++) {
+      var seg = new Segment(
+        cx + Math.cos(angle) * lengths[i],
+        cy + Math.sin(angle) * lengths[i],
+        lengths[i],
+        angle
+      );
+      seg.velX = 0;
+      seg.velY = 0;
+      seg.targetAngle = angle;
+      this.segments.push(seg);
+      cx = seg.x;
+      cy = seg.y;
+    }
+  }
+  
+  SpineChain.prototype.getPos = function(index) {
+    if (index < 0) index = 0;
+    if (index >= this.segments.length) index = this.segments.length - 1;
+    var seg = this.segments[index];
+    return {
+      x: seg.startX(),
+      y: seg.startY(),
+      endX: seg.x,
+      endY: seg.y,
+      angle: seg.angle
+    };
+  };
+  
+  SpineChain.prototype.update = function(headX, headY, headAngle, speed) {
+    var segs = this.segments;
+    
+    // First segment follows head
+    segs[0].follow(headX, headY);
+    
+    // Each segment follows the previous with some drag/wave
+    for (var i = 1; i < segs.length; i++) {
+      var prev = segs[i - 1];
+      var curr = segs[i];
+      
+      // Add some perpendicular wave motion based on speed and position
+      var waveAmt = Math.min(speed * 0.25, 3); // Further reduced wave
+      var waveFreq = 0.25;
+      var wave = Math.sin(walkPhase * 2 + i * waveFreq) * waveAmt;
+      
+      // Target position is behind previous segment with wave offset
+      var targetX = prev.x + Math.cos(prev.angle + Math.PI/2) * wave;
+      var targetY = prev.y + Math.sin(prev.angle + Math.PI/2) * wave;
+      
+      curr.follow(targetX, targetY);
+    }
+  };
+  
+  SpineChain.prototype.draw = function() {
+    for (var i = 0; i < this.segments.length; i++) {
+      this.segments[i].draw();
+    }
+  };
+
+  // ==================== IK CHAIN FOR LEGS ====================
+  function IKChain(lengths) {
+    this.lengths = lengths;
+    this.totalLen = 0;
+    for (var i = 0; i < lengths.length; i++) {
+      this.totalLen += lengths[i];
+    }
+    this.joints = []; // Joint positions
+    this.angles = [];
+    
+    // Initialize
+    for (var i = 0; i <= lengths.length; i++) {
+      this.joints.push({ x: 0, y: 0 });
+    }
+    for (var i = 0; i < lengths.length; i++) {
+      this.angles.push(0);
+    }
+  }
+  
+  IKChain.prototype.solve = function(baseX, baseY, targetX, targetY, bendDir, bodyAngle) {
+    var joints = this.joints;
+    var lengths = this.lengths;
+    
+    // Clamp target to reachable distance
+    var dx = targetX - baseX;
+    var dy = targetY - baseY;
+    var directDist = Math.sqrt(dx * dx + dy * dy);
+    var maxReach = this.totalLen * 0.95;
+    
+    if (directDist > maxReach) {
+      targetX = baseX + (dx / directDist) * maxReach;
+      targetY = baseY + (dy / directDist) * maxReach;
+      directDist = maxReach;
+    }
+    
+    joints[0].x = baseX;
+    joints[0].y = baseY;
+    joints[joints.length - 1].x = targetX;
+    joints[joints.length - 1].y = targetY;
+    
+    // Calculate bend direction - always perpendicular to the base-to-target line
+    // Use consistent bend based on leg side
+    var toTargetAngle = Math.atan2(dy, dx);
+    var bendAngle = toTargetAngle + (bendDir || 1) * Math.PI / 2;
+    
+    // Calculate how much bend we need based on how extended the leg is
+    var extension = directDist / this.totalLen;
+    var bendAmount = Math.sqrt(1 - extension * extension) * this.totalLen * 0.5;
+    
+    // Initialize middle joints with proper bend
+    for (var i = 1; i < joints.length - 1; i++) {
+      var t = i / (joints.length - 1);
+      var bendFactor = Math.sin(t * Math.PI); // Parabolic curve
+      joints[i].x = baseX + dx * t + Math.cos(bendAngle) * bendAmount * bendFactor;
+      joints[i].y = baseY + dy * t + Math.sin(bendAngle) * bendAmount * bendFactor;
+    }
+    
+    // FABRIK iterations to fix segment lengths
+    for (var iter = 0; iter < 5; iter++) {
+      // Backward pass
+      for (var i = joints.length - 2; i >= 0; i--) {
+        var jdx = joints[i].x - joints[i + 1].x;
+        var jdy = joints[i].y - joints[i + 1].y;
+        var d = Math.sqrt(jdx * jdx + jdy * jdy) || 0.001;
+        joints[i].x = joints[i + 1].x + (jdx / d) * lengths[i];
+        joints[i].y = joints[i + 1].y + (jdy / d) * lengths[i];
+      }
+      
+      // Forward pass
+      joints[0].x = baseX;
+      joints[0].y = baseY;
+      for (var i = 1; i < joints.length; i++) {
+        var jdx = joints[i].x - joints[i - 1].x;
+        var jdy = joints[i].y - joints[i - 1].y;
+        var d = Math.sqrt(jdx * jdx + jdy * jdy) || 0.001;
+        joints[i].x = joints[i - 1].x + (jdx / d) * lengths[i - 1];
+        joints[i].y = joints[i - 1].y + (jdy / d) * lengths[i - 1];
+      }
+    }
+    
+    // Calculate angles
+    for (var i = 0; i < lengths.length; i++) {
+      this.angles[i] = Math.atan2(
+        joints[i + 1].y - joints[i].y,
+        joints[i + 1].x - joints[i].x
+      );
+    }
+  };
+  
+  IKChain.prototype.getEnd = function() {
+    return this.joints[this.joints.length - 1];
+  };
+  
+  IKChain.prototype.draw = function() {
+    for (var i = 0; i < this.joints.length - 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(this.joints[i].x, this.joints[i].y);
+      ctx.lineTo(this.joints[i + 1].x, this.joints[i + 1].y);
+      ctx.stroke();
+    }
+  };
+
+  // ==================== LEG WITH GAIT CYCLE ====================
+  function Leg(getAttachment, side, lengths, restAngle, phaseOffset) {
+    this.getAttachment = getAttachment;
+    this.side = side;
+    this.lengths = lengths;
+    this.restAngle = restAngle;
+    this.phaseOffset = phaseOffset;
+    
+    this.chain = new IKChain(lengths);
+    this.totalLen = this.chain.totalLen;
+    
+    // Foot position
+    this.footX = 0;
+    this.footY = 0;
+    
+    // Gait parameters
+    this.strideLength = 25;
+    this.stepHeight = 12;
+    
+    // Initialize foot position
+    var attach = getAttachment();
+    var outwardAngle = attach.angle + Math.PI/2 * side;
+    this.footX = attach.x + Math.cos(outwardAngle) * this.totalLen * 0.6;
+    this.footY = attach.y + Math.sin(outwardAngle) * this.totalLen * 0.6;
+  }
+  
+  Leg.prototype.update = function(speed) {
+    var attach = this.getAttachment();
+    
+    // Leg extends perpendicular to body
+    var outwardAngle = attach.angle + Math.PI/2 * this.side;
+    // Forward/back is along body direction
+    var forwardAngle = attach.angle;
+    
+    // Fixed outward distance - leg ALWAYS stays extended
+    var outwardDist = this.totalLen * 0.6;
+    
+    // Walk cycle determines forward/back position
+    var phase = walkPhase + this.phaseOffset;
+    var cyclePos = Math.sin(phase); // -1 to 1
+    
+    // Forward/back offset based on walk cycle
+    var forwardOffset = cyclePos * this.strideLength * 0.5;
+    
+    // Calculate target foot position (always extended outward)
+    var targetX = attach.x + Math.cos(outwardAngle) * outwardDist + Math.cos(forwardAngle) * forwardOffset;
+    var targetY = attach.y + Math.sin(outwardAngle) * outwardDist + Math.sin(forwardAngle) * forwardOffset;
+    
+    // Determine if foot should be lifted (during forward swing)
+    var shouldLift = cyclePos > 0;
+    
+    if (shouldLift) {
+      // Foot is in swing phase - move quickly toward target
+      this.footX = lerp(this.footX, targetX, 0.3);
+      this.footY = lerp(this.footY, targetY, 0.3);
+      
+      // Add lift arc
+      var liftAmount = Math.sin(cyclePos * Math.PI) * this.stepHeight;
+      this.footX += Math.cos(outwardAngle) * liftAmount * 0.4;
+      this.footY += Math.sin(outwardAngle) * liftAmount * 0.4;
+    } else {
+      // Foot is planted - drag slowly toward target
+      this.footX = lerp(this.footX, targetX, 0.08);
+      this.footY = lerp(this.footY, targetY, 0.08);
+    }
+    
+    // CRITICAL: Ensure foot never gets too close to body
+    var dx = this.footX - attach.x;
+    var dy = this.footY - attach.y;
+    var footDist = Math.sqrt(dx * dx + dy * dy);
+    var minDist = this.totalLen * 0.4;
+    
+    if (footDist < minDist) {
+      // Push foot outward to minimum distance
+      this.footX = attach.x + (dx / footDist) * minDist;
+      this.footY = attach.y + (dy / footDist) * minDist;
+    }
+    
+    // Solve IK
+    this.chain.solve(attach.x, attach.y, this.footX, this.footY, this.side, attach.angle);
+  };
+  
+  Leg.prototype.draw = function() {
+    // Draw leg segments
+    var joints = this.chain.joints;
+    
+    // Draw the leg as connected segments
+    ctx.beginPath();
+    ctx.moveTo(joints[0].x, joints[0].y);
+    for (var i = 1; i < joints.length; i++) {
+      ctx.lineTo(joints[i].x, joints[i].y);
+    }
+    ctx.stroke();
+    
+    // Draw small joint circles for visibility
+    for (var i = 1; i < joints.length - 1; i++) {
+      ctx.beginPath();
+      ctx.arc(joints[i].x, joints[i].y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    
+    // Draw toes
+    var end = this.chain.getEnd();
+    var lastAngle = this.chain.angles[this.chain.angles.length - 1];
+    
+    for (var t = -2; t <= 2; t++) {
+      var toeAngle = lastAngle + t * 0.25 * this.side;
+      var tx1 = end.x + Math.cos(toeAngle) * 5;
+      var ty1 = end.y + Math.sin(toeAngle) * 5;
+      var tx2 = tx1 + Math.cos(toeAngle) * 4;
+      var ty2 = ty1 + Math.sin(toeAngle) * 4;
+      
+      ctx.beginPath();
+      ctx.moveTo(end.x, end.y);
+      ctx.lineTo(tx1, ty1);
+      ctx.lineTo(tx2, ty2);
+      ctx.stroke();
+    }
+  };
+
+  // ==================== BUILD THE CREATURE ====================
+  
+  // Head
+  var head = {
+    x: canvas.width / 2,
+    y: canvas.height / 2,
+    angle: Math.PI,
+    velX: 0,
+    velY: 0
+  };
+  
+  // Spine
+  var spineLengths = [];
+  for (var i = 0; i < 55; i++) {
+    var len = 4.5;
+    if (i < 5) len = 4;
+    else if (i > 45) len = 3.5 - (i - 45) * 0.15;
+    spineLengths.push(len);
+  }
+  var spine = new SpineChain(head.x, head.y, spineLengths, 0.1);
+  
+  function getSpinePos(index) {
+    return spine.getPos(index);
+  }
+  
+  // Antennae
+  function createAntenna(baseAngleOffset, curveDir) {
+    var segs = [];
+    for (var i = 0; i < 14; i++) {
+      segs.push(new Segment(0, 0, 5.5 - i * 0.25, 0));
+    }
+    return {
+      segments: segs,
+      baseAngleOffset: baseAngleOffset,
+      curveDir: curveDir
+    };
+  }
+  
+  var antennaL = createAntenna(0.35, 1);
+  var antennaR = createAntenna(-0.35, -1);
+  
+  function updateAntenna(ant, headX, headY, headAngle, speed) {
+    var segs = ant.segments;
+    var baseAngle = headAngle + ant.baseAngleOffset;
+    
+    // First segment attached to head
+    var ax = headX + Math.cos(baseAngle) * 3;
+    var ay = headY + Math.sin(baseAngle) * 3;
+    
+    segs[0].follow(ax, ay);
+    segs[0].angle = baseAngle + Math.sin(walkPhase * 1.5) * 0.08 * ant.curveDir;
+    segs[0].x = ax + Math.cos(segs[0].angle) * segs[0].len;
+    segs[0].y = ay + Math.sin(segs[0].angle) * segs[0].len;
+    
+    for (var i = 1; i < segs.length; i++) {
+      segs[i].follow(segs[i-1].x, segs[i-1].y);
+      // Add wave motion
+      var wave = Math.sin(walkPhase * 1.5 + i * 0.4) * 0.03 * ant.curveDir;
+      segs[i].angle += wave;
+      segs[i].x = segs[i].startX() + Math.cos(segs[i].angle) * segs[i].len;
+      segs[i].y = segs[i].startY() + Math.sin(segs[i].angle) * segs[i].len;
+    }
+  }
+  
+  function drawAntenna(ant) {
+    var segs = ant.segments;
+    for (var i = 0; i < segs.length; i++) {
+      segs[i].draw();
+      
+      // Hairs
+      if (i > 3 && i < segs.length - 2 && i % 2 === 0) {
+        var s = segs[i];
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x + Math.cos(s.angle + Math.PI/2) * 2, s.y + Math.sin(s.angle + Math.PI/2) * 2);
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x + Math.cos(s.angle - Math.PI/2) * 2, s.y + Math.sin(s.angle - Math.PI/2) * 2);
+        ctx.stroke();
+      }
+    }
+    
+    // Tips
+    var last = segs[segs.length - 1];
+    for (var f = -1; f <= 1; f++) {
+      ctx.beginPath();
+      ctx.moveTo(last.x, last.y);
+      ctx.lineTo(last.x + Math.cos(last.angle + f * 0.35) * 4,
+                 last.y + Math.sin(last.angle + f * 0.35) * 4);
+      ctx.stroke();
+    }
+  }
+  
+  // Mandibles and palps
+  var mandibleL = [], mandibleR = [], palpL = [], palpR = [];
+  for (var i = 0; i < 3; i++) {
+    mandibleL.push(new Segment(0, 0, 5 - i, 0));
+    mandibleR.push(new Segment(0, 0, 5 - i, 0));
+  }
+  for (var i = 0; i < 4; i++) {
+    palpL.push(new Segment(0, 0, 3, 0));
+    palpR.push(new Segment(0, 0, 3, 0));
+  }
+  
+  function updateMouthParts(headX, headY, headAngle) {
+    // Mandibles
+    var mAngleL = headAngle + 0.7 + Math.sin(walkPhase * 4) * 0.05;
+    var mAngleR = headAngle - 0.7 - Math.sin(walkPhase * 4) * 0.05;
+    
+    mandibleL[0].angle = mAngleL;
+    mandibleL[0].x = headX + Math.cos(mAngleL) * mandibleL[0].len;
+    mandibleL[0].y = headY + Math.sin(mAngleL) * mandibleL[0].len;
+    for (var i = 1; i < mandibleL.length; i++) {
+      mandibleL[i].follow(mandibleL[i-1].x, mandibleL[i-1].y);
+    }
+    
+    mandibleR[0].angle = mAngleR;
+    mandibleR[0].x = headX + Math.cos(mAngleR) * mandibleR[0].len;
+    mandibleR[0].y = headY + Math.sin(mAngleR) * mandibleR[0].len;
+    for (var i = 1; i < mandibleR.length; i++) {
+      mandibleR[i].follow(mandibleR[i-1].x, mandibleR[i-1].y);
+    }
+    
+    // Palps
+    var pAngleL = headAngle + 0.45;
+    var pAngleR = headAngle - 0.45;
+    
+    palpL[0].angle = pAngleL;
+    palpL[0].x = headX + Math.cos(pAngleL) * palpL[0].len;
+    palpL[0].y = headY + Math.sin(pAngleL) * palpL[0].len;
+    for (var i = 1; i < palpL.length; i++) {
+      palpL[i].follow(palpL[i-1].x, palpL[i-1].y);
+    }
+    
+    palpR[0].angle = pAngleR;
+    palpR[0].x = headX + Math.cos(pAngleR) * palpR[0].len;
+    palpR[0].y = headY + Math.sin(pAngleR) * palpR[0].len;
+    for (var i = 1; i < palpR.length; i++) {
+      palpR[i].follow(palpR[i-1].x, palpR[i-1].y);
+    }
+  }
+  
+  function drawMouthParts() {
+    for (var i = 0; i < mandibleL.length; i++) {
+      mandibleL[i].draw();
+      mandibleR[i].draw();
+    }
+    for (var i = 0; i < palpL.length; i++) {
+      palpL[i].draw();
+      palpR[i].draw();
+    }
+  }
+  
+  // Legs with alternating gait
+  var legs = [];
+  
+  // Phase offsets for alternating gait (like a centipede)
+  // Left and right legs on same segment are opposite phase
+  // Adjacent segments are slightly offset
+  
+  // Front legs
+  legs.push(new Leg(function() { return getSpinePos(4); }, 1, [8, 18, 14, 10], Math.PI/2 + 0.5, 0));
+  legs.push(new Leg(function() { return getSpinePos(4); }, -1, [8, 18, 14, 10], Math.PI/2 + 0.5, Math.PI));
+  
+  // Second pair
+  legs.push(new Leg(function() { return getSpinePos(12); }, 1, [7, 16, 12, 9], Math.PI/2 + 0.4, Math.PI * 0.5));
+  legs.push(new Leg(function() { return getSpinePos(12); }, -1, [7, 16, 12, 9], Math.PI/2 + 0.4, Math.PI * 1.5));
+  
+  // Third pair (largest)
+  legs.push(new Leg(function() { return getSpinePos(22); }, 1, [10, 22, 18, 12], Math.PI/2 + 0.35, Math.PI));
+  legs.push(new Leg(function() { return getSpinePos(22); }, -1, [10, 22, 18, 12], Math.PI/2 + 0.35, 0));
+  
+  // Fourth pair
+  legs.push(new Leg(function() { return getSpinePos(32); }, 1, [8, 18, 14, 10], Math.PI/2 + 0.3, Math.PI * 1.5));
+  legs.push(new Leg(function() { return getSpinePos(32); }, -1, [8, 18, 14, 10], Math.PI/2 + 0.3, Math.PI * 0.5));
+  
+  // Ribs
+  var ribs = [];
+  for (var i = 3; i < 42; i++) {
+    var t = (i - 3) / (42 - 3);
+    var ribSize = 4 + Math.sin(t * Math.PI) * 12;
+    if (ribSize > 2) {
+      ribs.push({
+        spineIndex: i,
+        size: ribSize,
+        segmentRatios: [0.45, 0.32, 0.25, 0.18],
+        segmentAngles: [-0.08, -0.22, -0.28, -0.32]
+      });
+    }
+  }
+  
+  // Tail fins
+  var tailFins = [];
+  for (var i = 42; i < 53; i++) {
+    var finSize = 3 - ((i - 42) / 11) * 2.5;
+    if (finSize > 0.5) {
+      tailFins.push({ spineIndex: i, size: finSize });
+    }
+  }
+  
+  // Dorsal spines
+  var dorsalSpines = [];
+  for (var i = 5; i < 45; i += 2) {
+    var height = 2 + Math.sin(((i - 5) / 40) * Math.PI) * 4;
+    dorsalSpines.push({ spineIndex: i, height: height });
+  }
+  
+  // Cerci
+  var cercusL = [], cercusR = [];
+  for (var i = 0; i < 6; i++) {
+    cercusL.push(new Segment(0, 0, 3, 0));
+    cercusR.push(new Segment(0, 0, 3, 0));
+  }
+
+  // ==================== ANIMATION ====================
+  var lastSpeed = 0;
+  
+  function animate() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    time += 0.016;
+    
+    // Update head - slower, more controlled movement
+    var dx = mouse.x - head.x;
+    var dy = mouse.y - head.y;
+    
+    head.velX += dx * 0.004;
+    head.velY += dy * 0.004;
+    head.velX *= 0.92;
+    head.velY *= 0.92;
+    
+    var speed = Math.sqrt(head.velX * head.velX + head.velY * head.velY);
+    if (speed > 7) {
+      head.velX = (head.velX / speed) * 7;
+      head.velY = (head.velY / speed) * 7;
+      speed = 7;
+    }
+    
+    head.x += head.velX;
+    head.y += head.velY;
+    
+    // Head angle - only update when moving
+    if (speed > 0.8) {
+      var targetAngle = Math.atan2(head.velY, head.velX) + Math.PI;
+      var angleDiff = targetAngle - head.angle;
+      while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+      while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+      head.angle += angleDiff * 0.1;
+    }
+    
+    // Update walk phase - always when moving, scale with speed
+    if (speed > 0.3) {
+      walkPhase += 0.08 + speed * 0.04;
+    }
+    
+    // Update spine
+    spine.update(head.x, head.y, head.angle, speed);
+    
+    // Update antennae
+    updateAntenna(antennaL, head.x, head.y, head.angle, speed);
+    updateAntenna(antennaR, head.x, head.y, head.angle, speed);
+    
+    // Update mouth parts
+    updateMouthParts(head.x, head.y, head.angle);
+    
+    // Update legs
+    for (var i = 0; i < legs.length; i++) {
+      legs[i].update(speed);
+    }
+    
+    // Update cerci
+    var tailPos = getSpinePos(50);
+    var cAngleL = tailPos.angle + Math.PI/2 + 0.4;
+    var cAngleR = tailPos.angle - Math.PI/2 - 0.4;
+    
+    cercusL[0].angle = cAngleL;
+    cercusL[0].x = tailPos.x + Math.cos(cAngleL) * cercusL[0].len;
+    cercusL[0].y = tailPos.y + Math.sin(cAngleL) * cercusL[0].len;
+    for (var i = 1; i < cercusL.length; i++) {
+      cercusL[i].follow(cercusL[i-1].x, cercusL[i-1].y);
+    }
+    
+    cercusR[0].angle = cAngleR;
+    cercusR[0].x = tailPos.x + Math.cos(cAngleR) * cercusR[0].len;
+    cercusR[0].y = tailPos.y + Math.sin(cAngleR) * cercusR[0].len;
+    for (var i = 1; i < cercusR.length; i++) {
+      cercusR[i].follow(cercusR[i-1].x, cercusR[i-1].y);
+    }
+    
+    lastSpeed = speed;
+    
+    // ==================== DRAWING ====================
+    ctx.strokeStyle = "rgba(215, 225, 220, 0.88)";
+    ctx.fillStyle = "rgba(215, 225, 220, 0.88)";
+    ctx.lineWidth = 1;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    
+    // Head
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Antennae
+    drawAntenna(antennaL);
+    drawAntenna(antennaR);
+    
+    // Mouth parts
+    drawMouthParts();
+    
+    // Spine
+    spine.draw();
+    
+    // Ribs
+    for (var r = 0; r < ribs.length; r++) {
+      var rib = ribs[r];
+      var pos = getSpinePos(rib.spineIndex);
+      
+      // Left rib
+      var lx = pos.x, ly = pos.y;
+      var lAngle = pos.angle + Math.PI/2 - 0.05;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      for (var s = 0; s < rib.segmentRatios.length; s++) {
+        var segLen = rib.size * rib.segmentRatios[s];
+        lAngle += rib.segmentAngles[s];
+        lx += Math.cos(lAngle) * segLen;
+        ly += Math.sin(lAngle) * segLen;
+        ctx.lineTo(lx, ly);
+      }
+      ctx.stroke();
+      
+      // Right rib
+      var rx = pos.x, ry = pos.y;
+      var rAngle = pos.angle - Math.PI/2 + 0.05;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      for (var s = 0; s < rib.segmentRatios.length; s++) {
+        var segLen = rib.size * rib.segmentRatios[s];
+        rAngle -= rib.segmentAngles[s];
+        rx += Math.cos(rAngle) * segLen;
+        ry += Math.sin(rAngle) * segLen;
+        ctx.lineTo(rx, ry);
+      }
+      ctx.stroke();
+      
+      // Extra detail
+      if (rib.size > 9) {
+        var midL = {
+          x: pos.x + Math.cos(pos.angle + Math.PI/2) * rib.size * 0.5,
+          y: pos.y + Math.sin(pos.angle + Math.PI/2) * rib.size * 0.5
+        };
+        var midR = {
+          x: pos.x + Math.cos(pos.angle - Math.PI/2) * rib.size * 0.5,
+          y: pos.y + Math.sin(pos.angle - Math.PI/2) * rib.size * 0.5
+        };
+        ctx.beginPath();
+        ctx.moveTo(midL.x, midL.y);
+        ctx.lineTo(midL.x + Math.cos(pos.angle) * rib.size * 0.15,
+                   midL.y + Math.sin(pos.angle) * rib.size * 0.15);
+        ctx.moveTo(midR.x, midR.y);
+        ctx.lineTo(midR.x + Math.cos(pos.angle) * rib.size * 0.15,
+                   midR.y + Math.sin(pos.angle) * rib.size * 0.15);
+        ctx.stroke();
+      }
+    }
+    
+    // Legs
+    for (var i = 0; i < legs.length; i++) {
+      legs[i].draw();
+    }
+    
+    // Dorsal spines
+    for (var d = 0; d < dorsalSpines.length; d++) {
+      var ds = dorsalSpines[d];
+      var pos = getSpinePos(ds.spineIndex);
+      var spineAngle = pos.angle - Math.PI/2;
+      
+      ctx.beginPath();
+      ctx.moveTo(pos.x, pos.y);
+      ctx.lineTo(pos.x + Math.cos(spineAngle) * ds.height,
+                 pos.y + Math.sin(spineAngle) * ds.height);
+      ctx.stroke();
+      
+      if (ds.height > 3.5 && ds.spineIndex % 4 === 1) {
+        var ex = pos.x + Math.cos(spineAngle) * ds.height;
+        var ey = pos.y + Math.sin(spineAngle) * ds.height;
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex + Math.cos(spineAngle + 0.5) * ds.height * 0.35,
+                   ey + Math.sin(spineAngle + 0.5) * ds.height * 0.35);
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex + Math.cos(spineAngle - 0.5) * ds.height * 0.35,
+                   ey + Math.sin(spineAngle - 0.5) * ds.height * 0.35);
+        ctx.stroke();
+      }
+    }
+    
+    // Tail fins
+    for (var f = 0; f < tailFins.length; f++) {
+      var fin = tailFins[f];
+      var pos = getSpinePos(fin.spineIndex);
+      ctx.beginPath();
+      ctx.moveTo(pos.x, pos.y);
+      ctx.lineTo(pos.x + Math.cos(pos.angle + Math.PI/2) * fin.size,
+                 pos.y + Math.sin(pos.angle + Math.PI/2) * fin.size);
+      ctx.moveTo(pos.x, pos.y);
+      ctx.lineTo(pos.x + Math.cos(pos.angle - Math.PI/2) * fin.size,
+                 pos.y + Math.sin(pos.angle - Math.PI/2) * fin.size);
+      ctx.stroke();
+    }
+    
+    // Tail fork
+    var tailTip = getSpinePos(54);
+    var fAngleL = tailTip.angle + 0.2;
+    var fAngleR = tailTip.angle - 0.2;
+    var fxL = tailTip.x, fyL = tailTip.y;
+    var fxR = tailTip.x, fyR = tailTip.y;
+    
+    ctx.beginPath();
+    ctx.moveTo(fxL, fyL);
+    for (var i = 0; i < 6; i++) {
+      var fLen = 3 - i * 0.35;
+      fAngleL += 0.05;
+      fxL += Math.cos(fAngleL) * fLen;
+      fyL += Math.sin(fAngleL) * fLen;
+      ctx.lineTo(fxL, fyL);
+    }
+    ctx.stroke();
+    
+    ctx.beginPath();
+    ctx.moveTo(fxR, fyR);
+    for (var i = 0; i < 6; i++) {
+      var fLen = 3 - i * 0.35;
+      fAngleR -= 0.05;
+      fxR += Math.cos(fAngleR) * fLen;
+      fyR += Math.sin(fAngleR) * fLen;
+      ctx.lineTo(fxR, fyR);
+    }
+    ctx.stroke();
+    
+    // Cerci
+    for (var i = 0; i < cercusL.length; i++) {
+      cercusL[i].draw();
+      cercusR[i].draw();
+    }
+    
+    // Neck frills
+    for (var n = 0; n < 5; n++) {
+      var neckPos = getSpinePos(n);
+      var frillSize = 3 + n * 0.8;
+      
+      ctx.beginPath();
+      ctx.moveTo(neckPos.x, neckPos.y);
+      var flx = neckPos.x + Math.cos(neckPos.angle + Math.PI/2) * frillSize;
+      var fly = neckPos.y + Math.sin(neckPos.angle + Math.PI/2) * frillSize;
+      ctx.lineTo(flx, fly);
+      ctx.lineTo(flx + Math.cos(neckPos.angle + 0.3) * frillSize * 0.5,
+                 fly + Math.sin(neckPos.angle + 0.3) * frillSize * 0.5);
+      ctx.stroke();
+      
+      ctx.beginPath();
+      ctx.moveTo(neckPos.x, neckPos.y);
+      var frx = neckPos.x + Math.cos(neckPos.angle - Math.PI/2) * frillSize;
+      var fry = neckPos.y + Math.sin(neckPos.angle - Math.PI/2) * frillSize;
+      ctx.lineTo(frx, fry);
+      ctx.lineTo(frx + Math.cos(neckPos.angle - 0.3) * frillSize * 0.5,
+                 fry + Math.sin(neckPos.angle - 0.3) * frillSize * 0.5);
+      ctx.stroke();
+    }
+    
+    requestAnimationFrame(animate);
+  }
+
+  // ==================== EVENTS ====================
+  document.addEventListener("mousemove", function(e) {
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+  });
+
+  document.addEventListener("touchmove", function(e) {
+    e.preventDefault();
+    mouse.x = e.touches[0].clientX;
+    mouse.y = e.touches[0].clientY;
+  }, { passive: false });
+
+  document.addEventListener("touchstart", function(e) {
+    mouse.x = e.touches[0].clientX;
+    mouse.y = e.touches[0].clientY;
+  }, { passive: true });
+
+  window.addEventListener("resize", resize);
+
+  animate();
+})();
+</script>
+</body>
+</html>
